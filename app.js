@@ -7,6 +7,8 @@ import { DEFAULT_RULES, summarizePeriod } from './lib/reimbursement.js';
 import { personalSpendByCategory, reimbursableByLine, categoryStatus, rentEarmark } from './lib/budget.js';
 import { accountBalances } from './lib/accounts.js';
 import { dueReminders, dueLabel, buildCardIcs } from './lib/cards.js';
+import { buildBudget, DEFAULT_CATEGORIES } from './lib/budgetview.js';
+import { pieSvg, pieLegend, fmtPct } from './lib/pie.js';
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const app = document.getElementById('app');
@@ -22,7 +24,7 @@ const TABLES = ['settings', 'allowance_schedule', 'reimbursement_rules', 'accoun
   'transactions', 'transaction_lines', 'recurring_templates', 'chanda_funds', 'chanda_cycle_setup', 'chanda_payments', 'chanda_progress'];
 
 const state = { session: null, view: 'home', month: null, accounts: [], categories: [], settings: null, allowance: [], rules: [],
-  txns: [], lines: [], chandaFunds: [], chandaProgress: [], loadError: null };
+  txns: [], lines: [], chandaFunds: [], chandaProgress: [], budgetPlans: [], budgetMonth: null, loadError: null };
 
 // ---------- helpers ----------
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -77,7 +79,7 @@ function openForm({ title, intro = '', body, submitLabel = 'Save', onSubmit, onO
 
 // ---------- data ----------
 async function loadAll() {
-  const [accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress] = await Promise.all([
+  const [accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, budgetPlans] = await Promise.all([
     must(sb.from('accounts').select('*').order('sort_order').order('name')),
     must(sb.from('categories').select('*').order('sort_order').order('name')),
     must(sb.from('settings').select('*').maybeSingle()),
@@ -87,8 +89,9 @@ async function loadAll() {
     must(sb.from('transaction_lines').select('*')),
     must(sb.from('chanda_funds').select('*').order('sort_order').order('name')),
     must(sb.from('chanda_progress').select('*')),
+    must(sb.from('budget_plans').select('*')),
   ]);
-  Object.assign(state, { accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, loadError: null });
+  Object.assign(state, { accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, budgetPlans, loadError: null });
 }
 
 const fundRow = (it, i = 0) => ({ name: it.name, kind: (it.basis === 'annual_fixed' || it.basis === 'any') ? 'annual' : 'percent', basis: it.basis,
@@ -100,11 +103,13 @@ async function ensureSeed() {
   let changed = false;
   if (!state.settings) { await must(sb.from('settings').insert({})); changed = true; }
   if (!state.categories.length) {
-    const top = ['Groceries', 'Eating out', 'Phone', 'Internet', 'Subscriptions', 'Entertainment', 'Car fuel', 'Rent', 'Chanda', 'General savings', 'Other'];
-    const kinds = { Rent: 'rent', Chanda: 'chanda', 'General savings': 'savings' };
-    const parents = await must(sb.from('categories').insert(top.map((name, i) => ({ name, kind: kinds[name] ?? 'expense', sort_order: (i + 1) * 10 }))).select());
-    const chandaId = parents.find((p) => p.name === 'Chanda').id;
-    await must(sb.from('categories').insert(CHANDA_DEFAULT_ITEMS.map((f, i) => ({ name: f.name, parent_id: chandaId, kind: 'chanda', sort_order: (i + 1) * 10 }))));
+    const tops = await must(sb.from('categories').insert(DEFAULT_CATEGORIES.map((c, i) => ({ name: c.name, kind: c.kind ?? 'expense', sort_order: (i + 1) * 10 }))).select());
+    const kids = [];
+    for (const c of DEFAULT_CATEGORIES) {
+      const parent = tops.find((t) => t.name === c.name);
+      (c.children ?? []).forEach((n, i) => kids.push({ name: n, parent_id: parent.id, kind: c.kind === 'chanda' ? 'chanda' : 'expense', sort_order: (i + 1) * 10 }));
+    }
+    if (kids.length) await must(sb.from('categories').insert(kids));
     changed = true;
   }
   if (!state.rules.length) {
@@ -128,6 +133,13 @@ async function ensureSeed() {
     const kids = state.categories.filter((c) => c.parent_id === chandaCat.id);
     await must(sb.from('categories').insert({ name: 'Waqf-e-Jadid', parent_id: chandaCat.id, kind: 'chanda', sort_order: nextSort(kids) }));
     changed = true;
+  }
+  if (changed) { await loadAll(); changed = false; }
+  if (!state.budgetPlans.length && state.settings) {   // starting monthly budgets, effective from the tracking start month
+    const from = `${monthKey(state.settings.tracking_start)}-01`;
+    const rows = DEFAULT_CATEGORIES.filter((c) => c.planned).map((c) => ({ category_id: state.categories.find((x) => x.name === c.name && !x.parent_id)?.id, month: from, planned_cents: c.planned }))
+      .filter((r) => r.category_id);
+    if (rows.length) { await must(sb.from('budget_plans').insert(rows)); changed = true; }
   }
   if (changed) await loadAll();
 }
@@ -534,8 +546,63 @@ function chandaRulesRow(f) {
   return row;
 }
 
-const VIEWS = { home: viewHome, activity: viewActivity, accounts: viewAccounts, chanda: viewChanda, categories: viewCategories, settings: viewSettings };
-const NAV = [['home', 'Home', '⌂'], ['activity', 'Activity', '☰'], ['accounts', 'Accounts', '◉'], ['chanda', 'Chanda', '◈'], ['settings', 'Settings', '⚙']];
+
+// ---------- Budget page ----------
+function budgetData() {
+  const key = state.budgetMonth ?? monthKey(todayLocal());
+  const sched = state.allowance.map((a) => ({ effectiveFrom: a.effective_from, cents: a.amount_cents }));
+  const allowance = currentAllowance(sched, `${key}-01`) ?? 0;
+  const b = buildBudget({ categories: state.categories, plans: state.budgetPlans, lines: expenseLines(), txns: state.txns, accounts: state.accounts,
+    rules: rulesFromState(todayLocal()), monthKey: key, allowanceCents: allowance, warnAt: (state.settings?.warn_at_percent ?? 90) / 100 });
+  return { key, label: calendarMonthOf(`${key}-01`).label, allowance, b };
+}
+
+function categoryPie(r) {
+  const GREY = { fill: '#3a3a3f', ink: '#f4eeea' };
+  if (r.isSavings) {
+    if (r.spentCents > r.plannedCents) return [{ name: 'Saved', cents: r.spentCents, fill: '#8fd6a4', pctText: `${fmtPct(r.percentUsed)} of goal` }];
+    return [{ name: 'Saved', cents: r.spentCents, fill: '#8fd6a4' }, { name: 'Still to save', cents: r.plannedCents - r.spentCents, ...GREY }];
+  }
+  if (r.spentCents > r.plannedCents) return [{ name: 'Spent', cents: r.spentCents, fill: '#ff8f8f', pctText: `${fmtPct(r.percentUsed)} of budget` }];
+  return [{ name: 'Spent', cents: r.spentCents, fill: '#8ecbff' }, { name: 'Left', cents: r.leftCents, ...GREY }];
+}
+
+function budgetCard(r) {
+  const slices = categoryPie(r);
+  const over = !r.isSavings && r.leftCents < 0;
+  const [l1, l2, l3] = r.isSavings ? ['Goal', 'Saved', 'To go'] : ['Budget', 'Spent', over ? 'Over by' : 'Left'];
+  const third = r.isSavings ? Math.max(0, r.leftCents) : Math.abs(r.leftCents);
+  return `<div class="card pie-card"><div class="row"><h3>${esc(r.name)}</h3><span class="status ${r.status.state}"><span aria-hidden="true">${r.status.icon}</span> ${r.status.label}</span></div>
+    ${pieSvg(slices, { label: r.name })}${pieLegend(slices)}
+    <div class="chanda-nums"><div><div class="small muted">${l1}</div><div class="amount">${fmtCad(r.plannedCents)}</div></div>
+      <div><div class="small muted">${l2}</div><div class="amount">${fmtCad(r.spentCents)}</div></div>
+      <div><div class="small muted">${l3}</div><div class="amount ${over ? 'neg' : ''}">${fmtCad(third)}</div></div></div></div>`;
+}
+
+function viewBudget() {
+  const d = budgetData(), b = d.b;
+  const zb = b.zeroBased;
+  const zbText = zb.state === 'zero_based' ? `✓ Every dollar has a job: your plan uses all ${fmtCad(zb.allowanceCents)}.`
+    : zb.state === 'unassigned' ? `◐ ${fmtCad(zb.unassignedCents)} of your ${fmtCad(zb.allowanceCents)} allowance is not assigned yet.`
+    : `⚠ Your plan is ${fmtCad(-zb.unassignedCents)} more than your ${fmtCad(zb.allowanceCents)} allowance.`;
+  const spentPie = b.spentSlices.length ? `${pieSvg(b.spentSlices, { label: 'Spent this month' })}${pieLegend(b.spentSlices)}` : '<p class="muted">Nothing spent yet this month.</p>';
+  return `<div class="wrap"><div class="page-head"><h1>Budget</h1><button class="primary" data-act="budget-edit">Edit budgets</button></div>
+    <div class="month-nav"><button data-act="budget-month" data-dir="-1" aria-label="Previous month">‹</button><div><b>${esc(d.label)}</b></div>
+      <button data-act="budget-month" data-dir="1" aria-label="Next month">›</button></div>
+    <div class="note">${esc(zbText)} Amounts are per month. Only your own cost counts: what work reimburses and your rent are left out.</div>
+    ${b.rows.length ? `<div class="card pie-card"><h2>Your ${fmtCad(b.plannedCents)} budget</h2><div class="small muted">How the month is divided</div>
+        ${pieSvg(b.planSlices, { label: 'Monthly budget' })}${pieLegend(b.planSlices)}</div>
+      <div class="card pie-card"><h2>What you have spent</h2>
+        <div class="small muted">${fmtCad(b.spentCents)} so far of ${fmtCad(b.plannedCents)} · <b>${fmtCad(Math.abs(b.leftCents))}</b> ${b.leftCents < 0 ? 'over' : 'left'}${b.unbudgetedSpentCents > 0 ? ` · includes ${fmtCad(b.unbudgetedSpentCents)} that is not in your budget` : ''}</div>
+        ${spentPie}</div>
+      <h2 class="group-h">Each category</h2><div class="budget-grid">${b.rows.map(budgetCard).join('')}</div>`
+      : `<div class="card"><p>No budgets are set for this month. Tap <b>Edit budgets</b> to add amounts.</p></div>`}
+    ${b.unbudgeted.length ? `<div class="card"><h3>No budget set</h3><p class="small muted">These are not part of your plan, so they have no pie. Spending here still counts above.</p>
+      <ul class="chips">${b.unbudgeted.map((u) => `<li>${esc(u.name)} <b>${fmtCad(u.spentCents)}</b></li>`).join('')}</ul></div>` : ''}</div>`;
+}
+
+const VIEWS = { home: viewHome, activity: viewActivity, accounts: viewAccounts, budget: viewBudget, chanda: viewChanda, categories: viewCategories, settings: viewSettings };
+const NAV = [['home', 'Home', '⌂'], ['activity', 'Activity', '☰'], ['budget', 'Budget', '◔'], ['accounts', 'Accounts', '◉'], ['chanda', 'Chanda', '◈'], ['settings', 'Settings', '⚙']];
 
 function renderLogin(message = '') {
   app.innerHTML = `<div class="login"><h1>Peach</h1><p class="muted">Sign in to continue.</p>
@@ -811,6 +878,35 @@ const handlers = {
     const sibs = state.categories.filter((x) => (x.parent_id ?? null) === (c.parent_id ?? null) && !x.archived_at);
     try { await reorder('categories', sibs, id, dir); await refresh(); } catch (e) { toast(e.message, true); } },
 
+  'budget-month': ({ dir }) => { state.budgetMonth = addMonthsKey(state.budgetMonth ?? monthKey(todayLocal()), parseInt(dir, 10)); render(); },
+  'budget-edit': () => {
+    const d = budgetData(), first = `${d.key}-01`;
+    const total = (dlg) => {
+      let t = 0;
+      dlg.querySelectorAll('[data-budget]').forEach((i) => { try { const c = toCents(i.value || '0'); if (c > 0) t += c; } catch { /* ignore half-typed values */ } });
+      const diff = d.allowance - t;
+      dlg.querySelector('[data-total]').textContent = `Adds up to ${fmtCad(t)} · allowance ${fmtCad(d.allowance)} · ${diff === 0 ? '✓ every dollar has a job' : diff > 0 ? `${fmtCad(diff)} not assigned` : `over by ${fmtCad(-diff)}`}`;
+    };
+    openForm({ title: `Budgets from ${d.label}`, submitLabel: 'Save budgets',
+      intro: 'Per month. Each amount carries forward until you change it, and earlier months are not rewritten. Leave blank for no budget.',
+      body: `${d.b.editable.map((r) => `<div class="field"><label>${esc(r.name)}</label><input data-budget name="b_${r.id}" inputmode="decimal" placeholder="0.00" value="${r.plannedCents ? centsToInput(r.plannedCents) : ''}"></div>`).join('')}
+        <div class="note" data-total></div>`,
+      onOpen: (dlg) => { dlg.addEventListener('input', () => total(dlg)); total(dlg); },
+      onSubmit: async (f) => {
+        const inserts = [], updates = [];
+        for (const r of d.b.editable) {
+          const raw = (f[`b_${r.id}`] ?? '').trim();
+          const cents = raw === '' ? 0 : toCents(raw);
+          if (cents < 0) throw new Error(`${r.name}: amount cannot be negative`);
+          if (cents === r.plannedCents) continue;
+          const existing = state.budgetPlans.find((p) => p.category_id === r.id && p.month === first);
+          if (existing) updates.push([existing.id, cents]); else inserts.push({ category_id: r.id, month: first, planned_cents: cents });
+        }
+        if (inserts.length) await must(sb.from('budget_plans').insert(inserts));
+        for (const [id, cents] of updates) await must(sb.from('budget_plans').update({ planned_cents: cents }).eq('id', id));
+        await refresh(); toast('Budgets saved');
+      } });
+  },
   'chanda-add': () => openForm({ title: 'Add Chanda item', submitLabel: 'Add', body: chandaRulesForm(null), onOpen: wireChandaRules,
     onSubmit: async (f) => {
       const row = chandaRulesRow(f);

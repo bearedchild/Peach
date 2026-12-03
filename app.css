@@ -148,3 +148,21 @@ dialog .big { margin-bottom: .1rem; }
 .bar-fill.ok { background: var(--good); } .bar-fill.over { background: var(--bad); }
 .prog.ok { color: var(--good); } .prog.warning { color: var(--warn); } .prog.over { color: var(--bad); }
 .chanda-nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; margin: .7rem 0 .4rem; }
+
+/* ---------- Budget page ---------- */
+.pie { display: block; width: 100%; height: auto; max-width: 480px; margin: .5rem auto; }
+.pie text { font-family: inherit; }
+.legend { list-style: none; margin: .25rem 0 .5rem; padding: 0; }
+.legend li { display: flex; align-items: center; gap: .6rem; padding: .25rem 0; font-size: .92rem; }
+.legend .sw { width: 14px; height: 14px; border-radius: 4px; flex: none; }
+.legend .lg-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.legend .lg-val { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+.budget-grid { display: grid; gap: .75rem; grid-template-columns: 1fr; }
+@media (min-width: 640px) { .budget-grid { grid-template-columns: 1fr 1fr; } }
+.budget-grid .card { margin-bottom: 0; }
+.status { font-size: .8rem; font-weight: 600; white-space: nowrap; }
+.status.ok { color: var(--good); } .status.warning { color: var(--warn); } .status.over { color: var(--bad); }
+.amount.neg { color: var(--bad); }
+.chips { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem; }
+.chips li { background: var(--card-2); border: 1px solid var(--line); border-radius: 99px; padding: .25rem .75rem; font-size: .88rem; }
+@media (max-width: 899px) { .nav a { font-size: .7rem; padding-left: .1rem; padding-right: .1rem; } }
