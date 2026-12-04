@@ -9,6 +9,7 @@ import { accountBalances } from './lib/accounts.js';
 import { dueReminders, dueLabel, buildCardIcs } from './lib/cards.js';
 import { buildBudget, DEFAULT_CATEGORIES } from './lib/budgetview.js';
 import { pieSvg, pieLegend, fmtPct } from './lib/pie.js';
+import { parseCsv, hasHeader, guessColumns, normalizeRows, planImport, ruleKeyword, parseAmountText } from './lib/csv.js';
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const app = document.getElementById('app');
@@ -24,7 +25,7 @@ const TABLES = ['settings', 'allowance_schedule', 'reimbursement_rules', 'accoun
   'transactions', 'transaction_lines', 'recurring_templates', 'chanda_funds', 'chanda_cycle_setup', 'chanda_payments', 'chanda_progress'];
 
 const state = { session: null, view: 'home', month: null, accounts: [], categories: [], settings: null, allowance: [], rules: [],
-  txns: [], lines: [], chandaFunds: [], chandaProgress: [], budgetPlans: [], budgetMonth: null, loadError: null };
+  txns: [], lines: [], chandaFunds: [], chandaProgress: [], budgetPlans: [], budgetMonth: null, importRules: [], imp: null, loadError: null };
 
 // ---------- helpers ----------
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -79,7 +80,7 @@ function openForm({ title, intro = '', body, submitLabel = 'Save', onSubmit, onO
 
 // ---------- data ----------
 async function loadAll() {
-  const [accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, budgetPlans] = await Promise.all([
+  const [accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, budgetPlans, importRules] = await Promise.all([
     must(sb.from('accounts').select('*').order('sort_order').order('name')),
     must(sb.from('categories').select('*').order('sort_order').order('name')),
     must(sb.from('settings').select('*').maybeSingle()),
@@ -90,8 +91,9 @@ async function loadAll() {
     must(sb.from('chanda_funds').select('*').order('sort_order').order('name')),
     must(sb.from('chanda_progress').select('*')),
     must(sb.from('budget_plans').select('*')),
+    must(sb.from('import_rules').select('*')),
   ]);
-  Object.assign(state, { accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, budgetPlans, loadError: null });
+  Object.assign(state, { accounts, categories, settings, allowance, rules, txns, lines, chandaFunds, chandaProgress, budgetPlans, importRules, loadError: null });
 }
 
 const fundRow = (it, i = 0) => ({ name: it.name, kind: (it.basis === 'annual_fixed' || it.basis === 'any') ? 'annual' : 'percent', basis: it.basis,
@@ -312,7 +314,7 @@ function viewActivity() {
   const list = state.txns.filter((t) => monthKey(t.date) === key);
   const label = calendarMonthOf(`${key}-01`).label;
   const items = displayItems(list);
-  return `<div class="wrap"><div class="page-head"><h1>Activity</h1></div>
+  return `<div class="wrap"><div class="page-head"><h1>Activity</h1><button data-act="import-open">Import CSV</button></div>
     <div class="month-nav"><button data-act="month" data-dir="-1" aria-label="Previous month">‹</button><div><b>${esc(label)}</b></div>
       <button data-act="month" data-dir="1" aria-label="Next month">›</button></div>
     <div class="card">${items.length ? renderItems(items) : '<p class="muted">Nothing recorded this month.</p>'}</div></div>`;
@@ -601,7 +603,106 @@ function viewBudget() {
       <ul class="chips">${b.unbudgeted.map((u) => `<li>${esc(u.name)} <b>${fmtCad(u.spentCents)}</b></li>`).join('')}</ul></div>` : ''}</div>`;
 }
 
-const VIEWS = { home: viewHome, activity: viewActivity, accounts: viewAccounts, budget: viewBudget, chanda: viewChanda, categories: viewCategories, settings: viewSettings };
+
+// ---------- Import (CSV) ----------
+const IMP_MAX_ROWS = 500;
+
+function impPlan() {
+  const im = state.imp;
+  const cands = normalizeRows(im.rows, im.map, { dateOrder: im.dateOrder, outSign: im.outSign, skipHeader: im.header });
+  im.plan = planImport(cands.slice(0, IMP_MAX_ROWS), { accountId: im.accountId, existing: state.txns, rules: state.importRules });
+  im.truncated = Math.max(0, cands.length - IMP_MAX_ROWS);
+}
+
+function impLoad(text, fileName) {
+  const rows = parseCsv(text);
+  if (rows.length < 2 && !(rows.length === 1 && !hasHeader(rows))) throw new Error('That file has no transactions in it.');
+  const header = hasHeader(rows);
+  const map = header ? guessColumns(rows[0]) : { date: 0, desc: 1, amount: 2, debit: -1, credit: -1 };
+  const probe = normalizeRows(rows, map, { skipHeader: header, outSign: 'negative' });
+  const pos = probe.filter((r) => r.cents > 0).length, neg = probe.filter((r) => r.cents < 0).length;
+  state.imp = { accountId: state.imp?.accountId ?? lsGet('peach.lastAccount') ?? '', fileName, rows, header, map, dateOrder: 'auto',
+    outSign: pos > neg ? 'positive' : 'negative', remember: true, plan: [], truncated: 0 };
+  impPlan();
+}
+
+function impCounts() {
+  const take = state.imp.plan.filter((r) => r.action === 'expense');
+  return { n: take.length, total: sum(take.map((r) => 0 - r.cents)), skipped: state.imp.plan.length - take.length };
+}
+
+function viewImport() {
+  const im = state.imp;
+  const accts = accountOptions(im?.accountId, { types: GROUP_ORDER });
+  const head = `<div class="page-head"><h1>Import CSV</h1><button data-act="import-close">Back</button></div>`;
+  const rulesBox = state.importRules.length ? `<div class="card"><h3>Remembered categories</h3><p class="small muted">When a description contains the word(s) below, Peach picks that category for you.</p>
+    <ul class="chips">${state.importRules.map((r) => `<li>${esc(r.keyword)} → ${esc(byId(state.categories, r.category_id)?.name ?? '?')} <button class="small danger" data-act="rule-delete" data-id="${r.id}" aria-label="Forget ${esc(r.keyword)}">✕</button></li>`).join('')}</ul></div>` : '';
+  if (!im) {
+    return `<div class="wrap">${head}<div class="card stack">
+      <p>Download your transactions from your bank's website as a CSV file, then choose it here. You will see a preview and nothing is saved until you press Import.</p>
+      <div class="field"><label>Which account is this file from?</label><select data-imp="accountId">${accts}</select></div>
+      <div class="field"><label>CSV file</label><input type="file" accept=".csv,text/csv,.txt" data-imp-file></div>
+      <p class="small muted">Only money going out is imported, as spending. Money coming in, card payments and transfers between your accounts are skipped, because they are not spending. Record those with the buttons on Home.</p></div>${rulesBox}</div>`;
+  }
+  const hdr = im.header ? im.rows[0] : im.rows[0].map((_, i) => `Column ${i + 1}`);
+  const colSel = (key, label) => `<div class="field"><label>${label}</label><select data-imp="map.${key}"><option value="-1">(none)</option>${hdr.map((h, i) => `<option value="${i}" ${im.map[key] === i ? 'selected' : ''}>${esc(h || `Column ${i + 1}`)}</option>`).join('')}</select></div>`;
+  const usesAmount = im.map.debit < 0 && im.map.credit < 0;
+  const c = impCounts();
+  const rowsHtml = im.plan.map((r, i) => {
+    const skip = r.action === 'skip';
+    const canImport = !r.error && r.cents < 0;
+    return `<div class="imp-row ${skip ? 'skipped' : ''}"><div class="row"><div><b>${esc(r.desc || '(no description)')}</b><div class="small muted">${esc(r.date ?? 'bad date')} · row ${r.line}</div></div>
+      <div class="amount ${r.cents < 0 ? '' : 'pos'}">${r.error ? '?' : `${r.cents < 0 ? '−' : '+'}${fmtCad(Math.abs(r.cents))}`}</div></div>
+      <div class="imp-ctl"><select data-imp-row="${i}" data-field="action" aria-label="Action for row ${r.line}"><option value="expense" ${skip ? '' : 'selected'} ${canImport ? '' : 'disabled'}>Import as spending</option><option value="skip" ${skip ? 'selected' : ''}>Skip</option></select>
+      ${skip ? '' : `<select data-imp-row="${i}" data-field="category" aria-label="Category for row ${r.line}"><option value="">No category yet</option>${categoryOptions(r.categoryId)}</select>`}</div>
+      ${skip && r.reason ? `<div class="small muted">${esc(r.reason)}</div>` : r.matched ? '<div class="small muted">Category remembered from before</div>' : ''}</div>`;
+  }).join('');
+  return `<div class="wrap">${head}
+    <div class="card stack"><div class="small muted">File: <b>${esc(im.fileName)}</b> · ${im.rows.length - (im.header ? 1 : 0)} rows</div>
+      <div class="field"><label>Account</label><select data-imp="accountId">${accts}</select></div>
+      <label class="check"><input type="checkbox" data-imp="header" ${im.header ? 'checked' : ''}> First row is column names</label>
+      <div class="grid3 imp-map">${colSel('date', 'Date')}${colSel('desc', 'Description')}${usesAmount ? colSel('amount', 'Amount') : ''}${colSel('debit', 'Money out column')}${colSel('credit', 'Money in column')}</div>
+      ${usesAmount ? `<div class="field"><label>In this file, spending is shown as</label><select data-imp="outSign"><option value="negative" ${im.outSign === 'negative' ? 'selected' : ''}>Negative numbers (−45.10)</option><option value="positive" ${im.outSign === 'positive' ? 'selected' : ''}>Positive numbers (45.10)</option></select></div>` : ''}
+      <div class="field"><label>Date order</label><select data-imp="dateOrder"><option value="auto" ${im.dateOrder === 'auto' ? 'selected' : ''}>Detect (month first unless the day is over 12)</option><option value="mdy" ${im.dateOrder === 'mdy' ? 'selected' : ''}>Month / Day / Year</option><option value="dmy" ${im.dateOrder === 'dmy' ? 'selected' : ''}>Day / Month / Year</option></select></div></div>
+    <div class="note"><b>${c.n}</b> to import (${fmtCad(c.total)} of spending) · <b>${c.skipped}</b> skipped${im.truncated ? ` · ${im.truncated} more rows not shown: import ${IMP_MAX_ROWS} at a time` : ''}. Check the preview, then press Import.</div>
+    <div class="card">${rowsHtml || '<p class="muted">No rows could be read. Check the column choices above.</p>'}</div>
+    <label class="check"><input type="checkbox" data-imp="remember" ${im.remember ? 'checked' : ''}> Remember the categories I pick for next time</label>
+    <div class="row"><button data-act="import-close">Cancel</button><button class="primary" data-act="import-run" ${c.n ? '' : 'disabled'}>Import ${c.n} transaction${c.n === 1 ? '' : 's'}</button></div>${rulesBox}</div>`;
+}
+
+async function importRun() {
+  const im = state.imp;
+  if (!im?.accountId) throw new Error('Choose which account this file is from.');
+  const take = im.plan.filter((r) => r.action === 'expense');
+  if (!take.length) throw new Error('Nothing to import.');
+  for (const r of take) { if (!(r.cents < 0) || !r.date) throw new Error(`Row ${r.line} cannot be imported.`); }
+  const made = [];
+  try {
+    for (let i = 0; i < take.length; i += 200) {
+      const chunk = take.slice(i, i + 200);
+      const txns = await must(sb.from('transactions').insert(chunk.map((r) => ({ account_id: im.accountId, date: r.date, amount_cents: r.cents, kind: 'expense', payee: r.desc ? r.desc.slice(0, 80) : null }))).select());
+      if (txns.length !== chunk.length) throw new Error('The database did not confirm every row, so nothing was kept.');
+      made.push(...txns);
+      await must(sb.from('transaction_lines').insert(txns.map((t, k) => ({ transaction_id: t.id, category_id: chunk[k].categoryId || null, amount_cents: 0 - chunk[k].cents, reimb_budget: null, reimb_eligible: false }))));
+    }
+  } catch (e) {
+    if (made.length) await sb.from('transactions').delete().in('id', made.map((t) => t.id));   // all or nothing
+    throw e;
+  }
+  let remembered = 0;
+  if (im.remember) {
+    const have = new Set(state.importRules.map((r) => r.keyword.toUpperCase()));
+    const fresh = new Map();
+    for (const r of take) { const kw = ruleKeyword(r.desc); if (r.categoryId && kw && !have.has(kw) && !fresh.has(kw)) fresh.set(kw, r.categoryId); }
+    if (fresh.size) { try { await must(sb.from('import_rules').insert([...fresh].map(([keyword, category_id]) => ({ keyword, category_id })))); remembered = fresh.size; } catch { /* rules are a convenience; the import itself succeeded */ } }
+  }
+  lsSet('peach.lastAccount', im.accountId);
+  state.imp = null; state.month = monthKey(take[0].date);
+  await refresh(); location.hash = '#activity';
+  toast(`Imported ${take.length} transaction${take.length === 1 ? '' : 's'}${remembered ? ` · remembered ${remembered} categor${remembered === 1 ? 'y' : 'ies'}` : ''}`);
+}
+
+const VIEWS = { import: viewImport, home: viewHome, activity: viewActivity, accounts: viewAccounts, budget: viewBudget, chanda: viewChanda, categories: viewCategories, settings: viewSettings };
 const NAV = [['home', 'Home', '⌂'], ['activity', 'Activity', '☰'], ['budget', 'Budget', '◔'], ['accounts', 'Accounts', '◉'], ['chanda', 'Chanda', '◈'], ['settings', 'Settings', '⚙']];
 
 function renderLogin(message = '') {
@@ -878,6 +979,11 @@ const handlers = {
     const sibs = state.categories.filter((x) => (x.parent_id ?? null) === (c.parent_id ?? null) && !x.archived_at);
     try { await reorder('categories', sibs, id, dir); await refresh(); } catch (e) { toast(e.message, true); } },
 
+  'import-open': () => { if (needAccounts()) return; state.imp = null; location.hash = '#import'; },
+  'import-close': () => { state.imp = null; location.hash = '#activity'; render(); },
+  'import-run': async (_, ) => { const b = document.querySelector('[data-act=import-run]'); if (b) b.disabled = true;
+    try { await importRun(); } catch (ex) { toast(ex.message || String(ex), true); if (b) b.disabled = false; } },
+  'rule-delete': async ({ id }) => { try { await must(sb.from('import_rules').delete().eq('id', id)); await refresh(); } catch (ex) { toast(ex.message || String(ex), true); } },
   'budget-month': ({ dir }) => { state.budgetMonth = addMonthsKey(state.budgetMonth ?? monthKey(todayLocal()), parseInt(dir, 10)); render(); },
   'budget-edit': () => {
     const d = budgetData(), first = `${d.key}-01`;
@@ -984,7 +1090,22 @@ app.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
   if (b && handlers[b.dataset.act]) handlers[b.dataset.act](b.dataset);
 });
-app.addEventListener('change', (e) => {
+app.addEventListener('change', async (e) => {
+  const t = e.target;
+  try {
+    if (t.matches?.('[data-imp-file]')) { const f = t.files?.[0]; if (f) { impLoad(await f.text(), f.name); render(); } return; }
+    if (t.matches?.('[data-imp-row]')) { const r = state.imp.plan[+t.dataset.impRow]; if (t.dataset.field === 'action') r.action = t.value; else r.categoryId = t.value; render(); return; }
+    if (t.matches?.('[data-imp]')) {
+      const k = t.dataset.imp, im = state.imp ?? (state.imp = null);
+      if (k === 'accountId') { if (im) { im.accountId = t.value; impPlan(); } else lsSet('peach.lastAccount', t.value); }
+      else if (!im) return;
+      else if (k === 'remember') im.remember = t.checked;
+      else if (k === 'header') { im.header = t.checked; impPlan(); }
+      else if (k.startsWith('map.')) { im.map[k.slice(4)] = parseInt(t.value, 10); impPlan(); }
+      else { im[k] = t.value; impPlan(); }
+      render(); return;
+    }
+  } catch (ex) { toast(ex.message || String(ex), true); return; }
   const sel = e.target.closest?.('[data-freq]');
   if (!sel) return;
   const form = sel.closest('form'), freq = sel.value;
